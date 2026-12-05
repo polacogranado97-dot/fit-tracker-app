@@ -1,53 +1,55 @@
 -- ==============================================================================
 -- FIT TRACKER PRO - MIGRACIÓN SQL V4 (PESOS POR SERIE Y SEMANA 6)
--- Base de Datos: fit_tracker_db
--- Motor: MariaDB / MySQL (InnoDB con soporte UTF8mb4)
+-- Compatible con: MySQL 8.0+ y MariaDB 10.2+
 -- Archivo: migracion_v4_series_s6.sql
--- 
--- INSTRUCCIONES DE USO:
--- 1. Desde phpMyAdmin:
---    a) Selecciona la base de datos `fit_tracker_db` a la izquierda.
---    b) Haz clic en la pestaña "Importar" del menú superior (NO usar la pestaña "Estructura" ni formularios visuales).
---    c) En "Seleccionar archivo", elige este archivo `migracion_v4_series_s6.sql`.
---    d) Haz clic en el botón "Continuar" al final de la página.
 --
--- 2. O desde la pestaña "SQL" de phpMyAdmin:
---    Copia y pega todo el contenido de este archivo en la caja de texto y pulsa "Continuar".
+-- CÓMO EJECUTAR (SIN USAR EL FORMULARIO VISUAL DE ESTRUCTURA DE PHPMYADMIN):
+-- 1. En phpMyAdmin:
+--    a) Haz clic en el nombre de tu base de datos en el panel izquierdo (ej. fit_tracker_db).
+--    b) Abre la pestaña "SQL" o "Importar" en el menú superior.
+--    c) Pega este script o selecciona este archivo y pulsa "Continuar".
+-- 2. Desde consola (CLI):
+--    mysql -u root -p nombre_de_tu_bd < migracion_v4_series_s6.sql
 -- ==============================================================================
 
-USE `fit_tracker_db`;
+-- 1. Agregar columna `pesos_series` en `registro_cargas` solo si aún no existe
+SET @col_exists := (
+    SELECT COUNT(*)
+    FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME = 'registro_cargas'
+      AND COLUMN_NAME = 'pesos_series'
+);
 
--- Desactivar temporalmente revisión de claves foráneas para operaciones seguras
-SET FOREIGN_KEY_CHECKS = 0;
+SET @sql_add_col := IF(
+    @col_exists = 0,
+    "ALTER TABLE `registro_cargas` ADD COLUMN `pesos_series` TEXT NULL DEFAULT NULL COMMENT 'JSON array con pesos por serie ej [30, 35, 35, 45]' AFTER `peso_kg`",
+    'SELECT "OK: La columna pesos_series ya existe en registro_cargas" AS estado'
+);
+PREPARE stmt_col FROM @sql_add_col;
+EXECUTE stmt_col;
+DEALLOCATE PREPARE stmt_col;
 
--- ------------------------------------------------------------------------------
--- 1. Agregar columna `pesos_series` si aún no existe en la tabla `registro_cargas`
--- ------------------------------------------------------------------------------
-ALTER TABLE `registro_cargas` 
-ADD COLUMN IF NOT EXISTS `pesos_series` TEXT NULL DEFAULT NULL 
-COMMENT 'JSON array con pesos por serie ej [30, 35, 35, 45]' 
-AFTER `peso_kg`;
+-- 2. Actualizar restricción de semanas válidas para permitir S1..S6
+SET @old_chk := (
+    SELECT COUNT(*)
+    FROM information_schema.TABLE_CONSTRAINTS
+    WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME = 'registro_cargas'
+      AND CONSTRAINT_NAME = 'chk_semana_valida'
+);
 
--- ------------------------------------------------------------------------------
--- 2. Eliminar restricción de semana anterior (S1..S5) si existe
--- ------------------------------------------------------------------------------
-ALTER TABLE `registro_cargas` 
-DROP CONSTRAINT IF EXISTS `chk_semana_valida`;
+SET @sql_drop_chk := IF(
+    @old_chk > 0,
+    'ALTER TABLE `registro_cargas` DROP CONSTRAINT `chk_semana_valida`',
+    'SELECT "OK: Sin restriccion previa chk_semana_valida" AS estado'
+);
+PREPARE stmt_drop_chk FROM @sql_drop_chk;
+EXECUTE stmt_drop_chk;
+DEALLOCATE PREPARE stmt_drop_chk;
 
--- ------------------------------------------------------------------------------
--- 3. Crear restricción actualizada que permite microciclos de Semana 1 a 6 (S1..S6)
--- ------------------------------------------------------------------------------
-ALTER TABLE `registro_cargas` 
+ALTER TABLE `registro_cargas`
 ADD CONSTRAINT `chk_semana_valida` CHECK (`semana` BETWEEN 1 AND 6);
 
--- ------------------------------------------------------------------------------
--- 4. Actualizar comentario de la columna semana
--- ------------------------------------------------------------------------------
-ALTER TABLE `registro_cargas` 
+ALTER TABLE `registro_cargas`
 MODIFY COLUMN `semana` INT NOT NULL COMMENT 'Semana del microciclo (1 al 6)';
-
--- Reactivar revisión de claves foráneas
-SET FOREIGN_KEY_CHECKS = 1;
-
--- Verificación final informativa (muestra la estructura actualizada)
-SHOW COLUMNS FROM `registro_cargas` LIKE 'pesos_series';

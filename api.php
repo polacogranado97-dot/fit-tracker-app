@@ -97,9 +97,9 @@ try {
             $stmt->execute([$nombre, $apellido, $email, $hash, $rol, $peso, $telefono, $activo]);
             $newUserId = (int)$pdo->lastInsertId();
 
-            // Inicializar automáticamente su primera rutina de 5 microciclos
+            // Inicializar automáticamente su primera rutina de 6 microciclos
             $stmtR = $pdo->prepare("INSERT INTO rutinas_semana (cliente_id, nombre, descripcion, fecha_inicio, activo) 
-                                    VALUES (?, 'Mesociclo 1 (S1-S5)', 'Planificación inicial de 5 microciclos', CURDATE(), 1)");
+                                    VALUES (?, 'Mesociclo 1 (S1-S6)', 'Planificación inicial de 6 microciclos', CURDATE(), 1)");
             $stmtR->execute([$newUserId]);
 
             // Iniciar sesión inmediatamente para el usuario registrado
@@ -325,10 +325,10 @@ try {
                 $stmt->execute([$nombre, $apellido, $email, $hash, $rol, $adminIdAsignado, $peso, $telefono, $observaciones, $activo]);
                 $id = (int)$pdo->lastInsertId();
 
-                // Si es cliente, crear automáticamente su primera rutina de 5 semanas
+                // Si es cliente, crear automáticamente su primera rutina de 6 semanas
                 if ($rol === 'cliente') {
                     $stmtR = $pdo->prepare("INSERT INTO rutinas_semana (cliente_id, nombre, descripcion, fecha_inicio, activo) 
-                                            VALUES (?, 'Mesociclo 1 (S1-S5)', 'Planificación inicial de 5 microciclos', CURDATE(), 1)");
+                                            VALUES (?, 'Mesociclo 1 (S1-S6)', 'Planificación inicial de 6 microciclos', CURDATE(), 1)");
                     $stmtR->execute([$id]);
                 }
                 $mensaje = 'Nuevo usuario registrado con éxito en su espacio de gestión.';
@@ -699,22 +699,41 @@ try {
                 $porcentaje = 0.00;
             }
 
-            $stmtUpsert = $pdo->prepare("INSERT INTO registro_cargas (ejercicio_id, semana, peso_kg, pesos_series, porcentaje_carga, completado, notas)
-                                         VALUES (?, ?, ?, ?, ?, ?, ?)
-                                         ON DUPLICATE KEY UPDATE 
-                                            peso_kg = VALUES(peso_kg),
-                                            pesos_series = VALUES(pesos_series),
-                                            porcentaje_carga = VALUES(porcentaje_carga),
-                                            completado = VALUES(completado),
-                                            notas = VALUES(notas),
-                                            updated_at = NOW()");
-            $stmtUpsert->execute([$ejercicioId, $semana, $pesoKg, $pesosSeriesJson, $porcentaje, $completado, $notas]);
+            $hasPesosSeriesCol = hasRegistroCargasPesosSeries($pdo);
+            if ($hasPesosSeriesCol) {
+                $stmtUpsert = $pdo->prepare("INSERT INTO registro_cargas (ejercicio_id, semana, peso_kg, pesos_series, porcentaje_carga, completado, notas)
+                                             VALUES (?, ?, ?, ?, ?, ?, ?)
+                                             ON DUPLICATE KEY UPDATE 
+                                                peso_kg = VALUES(peso_kg),
+                                                pesos_series = VALUES(pesos_series),
+                                                porcentaje_carga = VALUES(porcentaje_carga),
+                                                completado = VALUES(completado),
+                                                notas = VALUES(notas),
+                                                updated_at = NOW()");
+                $stmtUpsert->execute([$ejercicioId, $semana, $pesoKg, $pesosSeriesJson, $porcentaje, $completado, $notas]);
+            } else {
+                $stmtUpsert = $pdo->prepare("INSERT INTO registro_cargas (ejercicio_id, semana, peso_kg, porcentaje_carga, completado, notas)
+                                             VALUES (?, ?, ?, ?, ?, ?)
+                                             ON DUPLICATE KEY UPDATE 
+                                                peso_kg = VALUES(peso_kg),
+                                                porcentaje_carga = VALUES(porcentaje_carga),
+                                                completado = VALUES(completado),
+                                                notas = VALUES(notas),
+                                                updated_at = NOW()");
+                $stmtUpsert->execute([$ejercicioId, $semana, $pesoKg, $porcentaje, $completado, $notas]);
+            }
 
             $stmtGet = $pdo->prepare("SELECT * FROM registro_cargas WHERE ejercicio_id = ? AND semana = ?");
             $stmtGet->execute([$ejercicioId, $semana]);
             $cargaGuardada = $stmtGet->fetch();
-            if ($cargaGuardada && !empty($cargaGuardada['pesos_series'])) {
-                $cargaGuardada['pesos_series'] = json_decode($cargaGuardada['pesos_series'], true);
+            if ($cargaGuardada) {
+                if (!empty($cargaGuardada['pesos_series'])) {
+                    $cargaGuardada['pesos_series'] = json_decode($cargaGuardada['pesos_series'], true);
+                } elseif (isset($cleanSeries)) {
+                    $cargaGuardada['pesos_series'] = $cleanSeries;
+                } else {
+                    $cargaGuardada['pesos_series'] = null;
+                }
             }
             sendJsonResponse(true, $cargaGuardada, "Carga para Semana $semana actualizada correctamente.");
             break;
@@ -764,17 +783,30 @@ try {
                 ? round(($nuevoPeso / $unRm) * 100, 2)
                 : (float)($origen['porcentaje_carga'] ?? 0.00);
             $pesosSeriesOrigen = $origen['pesos_series'] ?? null;
+            $hasPesosSeriesCol = hasRegistroCargasPesosSeries($pdo);
 
-            $stmtUpsert = $pdo->prepare("INSERT INTO registro_cargas (ejercicio_id, semana, peso_kg, pesos_series, porcentaje_carga, completado, notas)
-                                         VALUES (?, ?, ?, ?, ?, 0, ?)
-                                         ON DUPLICATE KEY UPDATE 
-                                            peso_kg = VALUES(peso_kg),
-                                            pesos_series = VALUES(pesos_series),
-                                            porcentaje_carga = VALUES(porcentaje_carga),
-                                            completado = 0,
-                                            notas = VALUES(notas),
-                                            updated_at = NOW()");
-            $stmtUpsert->execute([$ejercicioId, $semanaDestino, $nuevoPeso, $pesosSeriesOrigen, $nuevoPorcentaje, $origen['notas'] ?: ('Copiado desde S' . $semanaOrigen)]);
+            if ($hasPesosSeriesCol) {
+                $stmtUpsert = $pdo->prepare("INSERT INTO registro_cargas (ejercicio_id, semana, peso_kg, pesos_series, porcentaje_carga, completado, notas)
+                                             VALUES (?, ?, ?, ?, ?, 0, ?)
+                                             ON DUPLICATE KEY UPDATE 
+                                                peso_kg = VALUES(peso_kg),
+                                                pesos_series = VALUES(pesos_series),
+                                                porcentaje_carga = VALUES(porcentaje_carga),
+                                                completado = 0,
+                                                notas = VALUES(notas),
+                                                updated_at = NOW()");
+                $stmtUpsert->execute([$ejercicioId, $semanaDestino, $nuevoPeso, $pesosSeriesOrigen, $nuevoPorcentaje, $origen['notas'] ?: ('Copiado desde S' . $semanaOrigen)]);
+            } else {
+                $stmtUpsert = $pdo->prepare("INSERT INTO registro_cargas (ejercicio_id, semana, peso_kg, porcentaje_carga, completado, notas)
+                                             VALUES (?, ?, ?, ?, 0, ?)
+                                             ON DUPLICATE KEY UPDATE 
+                                                peso_kg = VALUES(peso_kg),
+                                                porcentaje_carga = VALUES(porcentaje_carga),
+                                                completado = 0,
+                                                notas = VALUES(notas),
+                                                updated_at = NOW()");
+                $stmtUpsert->execute([$ejercicioId, $semanaDestino, $nuevoPeso, $nuevoPorcentaje, $origen['notas'] ?: ('Copiado desde S' . $semanaOrigen)]);
+            }
 
             sendJsonResponse(true, [
                 'ejercicio_id'     => $ejercicioId,

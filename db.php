@@ -76,7 +76,74 @@ function getDBConnection(): PDO {
         }
     }
 
+    // Asegurar que la tabla registro_cargas tenga la columna pesos_series y soporte S1..S6
+    ensureRegistroCargasSchema($pdo);
+
     return $pdo;
+}
+
+/**
+ * Verifica y aplica de forma segura e idempotente la migración de `registro_cargas`
+ * (columna `pesos_series` y restricción `chk_semana_valida` para semanas 1..6)
+ * sobre la base de datos actualmente conectada (MySQL 5.7/8.0 y MariaDB 10+).
+ */
+function ensureRegistroCargasSchema(PDO $pdo): void {
+    static $checked = false;
+    if ($checked) {
+        return;
+    }
+    $checked = true;
+
+    try {
+        $stmtTable = $pdo->query("SHOW TABLES LIKE 'registro_cargas'");
+        if (!$stmtTable || !$stmtTable->fetch()) {
+            return;
+        }
+
+        // 1. Verificar existencia de `pesos_series`
+        $stmtCol = $pdo->query("SHOW COLUMNS FROM `registro_cargas` LIKE 'pesos_series'");
+        if (!$stmtCol || !$stmtCol->fetch()) {
+            $pdo->exec("ALTER TABLE `registro_cargas` ADD COLUMN `pesos_series` TEXT NULL DEFAULT NULL COMMENT 'JSON array con pesos por serie ej [30, 35, 35, 45]' AFTER `peso_kg`");
+        }
+
+        // 2. Verificar restricción `chk_semana_valida` (debe permitir 1..6)
+        $stmtCreate = $pdo->query("SHOW CREATE TABLE `registro_cargas`");
+        $createRow = $stmtCreate ? $stmtCreate->fetch(PDO::FETCH_ASSOC) : null;
+        $createSql = $createRow['Create Table'] ?? '';
+
+        if ($createSql !== '' && stripos($createSql, 'chk_semana_valida') !== false) {
+            if (preg_match('/chk_semana_valida.*?between\s+1\s+and\s+5/i', $createSql)) {
+                try {
+                    $pdo->exec("ALTER TABLE `registro_cargas` DROP CHECK `chk_semana_valida`");
+                } catch (PDOException $eDropCheck) {
+                    try {
+                        $pdo->exec("ALTER TABLE `registro_cargas` DROP CONSTRAINT `chk_semana_valida`");
+                    } catch (PDOException $eDropConstraint) {
+                        // Continuar si el motor no soporta DROP CONSTRAINT
+                    }
+                }
+                try {
+                    $pdo->exec("ALTER TABLE `registro_cargas` ADD CONSTRAINT `chk_semana_valida` CHECK (`semana` BETWEEN 1 AND 6)");
+                } catch (PDOException $eAddCheck) {
+                    // Ignorar si ya existe o no está soportado
+                }
+            }
+        }
+    } catch (PDOException $e) {
+        // No bloquear la conexión si el usuario DB no tiene permisos de ALTER
+    }
+}
+
+/**
+ * Indica si la columna `pesos_series` existe actualmente en `registro_cargas`.
+ */
+function hasRegistroCargasPesosSeries(PDO $pdo): bool {
+    try {
+        $stmt = $pdo->query("SHOW COLUMNS FROM `registro_cargas` LIKE 'pesos_series'");
+        return (bool)($stmt && $stmt->fetch());
+    } catch (PDOException $e) {
+        return false;
+    }
 }
 
 /**

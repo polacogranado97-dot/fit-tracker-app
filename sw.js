@@ -1,7 +1,7 @@
 /**
  * Service Worker para FitTracker App (PWA) - Corregido para evitar errores de red
  */
-const CACHE_NAME = 'fittracker-cache-v4';
+const CACHE_NAME = 'fittracker-cache-v5';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',

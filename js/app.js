@@ -22,7 +22,8 @@ const AppState = {
     fotoCompararA: null,     // ID foto A para comparador
     fotoCompararB: null,     // ID foto B para comparador
     cargando: false,
-    saveDebounceTimers: {}
+    saveDebounceTimers: {},
+    inFlightSaves: {}
 };
 
 // Ruta relativa local para evitar errores de IP o servidor externo
@@ -1026,8 +1027,12 @@ async function flushPendingSaves() {
             promises.push(guardarCargaInmediata(parseInt(ejIdStr), AppState.semanaActiva));
         }
     }
+    const inflight = Object.values(AppState.inFlightSaves).filter(Boolean);
+    if (inflight.length > 0) {
+        promises.push(...inflight);
+    }
     if (promises.length > 0) {
-        await Promise.all(promises);
+        await Promise.allSettled(promises);
     }
 }
 
@@ -1076,44 +1081,53 @@ async function guardarCargaInmediata(ejercicioId, semanaTarget = null) {
 
     actualizarIndicadorGuardado(ejercicioId, 'Sincronizando...', 'text-cyan-400');
 
-    try {
-        const payload = {
-            ejercicio_id: ejercicioId,
-            semana: targetSemana,
-            peso_kg: pesoKg,
-            pesos_series: pesosSeries,
-            porcentaje_carga: porcentaje,
-            completado: completado,
-            notas: notas
-        };
+    const savePromise = (async () => {
+        try {
+            const payload = {
+                ejercicio_id: ejercicioId,
+                semana: targetSemana,
+                peso_kg: pesoKg,
+                pesos_series: pesosSeries,
+                porcentaje_carga: porcentaje,
+                completado: completado,
+                notas: notas
+            };
 
-        const res = await fetch(`${API_URL}?action=carga_guardar`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
+            const res = await fetch(`${API_URL}?action=carga_guardar`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
 
-        const json = await res.json();
-        if (json.success) {
-            actualizarIndicadorGuardado(ejercicioId, 'Guardado ✓', 'text-emerald-400');
-            if (ej.historial_cargas) {
-                ej.historial_cargas[targetSemana] = json.data;
+            const json = await res.json();
+            if (json.success) {
+                actualizarIndicadorGuardado(ejercicioId, 'Guardado ✓', 'text-emerald-400');
+                if (ej.historial_cargas) {
+                    ej.historial_cargas[targetSemana] = json.data;
+                }
+                if (targetSemana === AppState.semanaActiva) {
+                    ej.carga_actual = json.data;
+                }
+                const miniBadge = document.getElementById(`hist-badge-${ejercicioId}-${targetSemana}`);
+                if (miniBadge) {
+                    const savedPeso = parseFloat(json.data.peso_kg) || 0;
+                    miniBadge.textContent = savedPeso > 0 ? `${savedPeso.toFixed(1)}k` : '-';
+                }
+            } else {
+                actualizarIndicadorGuardado(ejercicioId, 'Error', 'text-rose-400');
+                mostrarToast(json.message || 'Error al guardar carga', 'error');
             }
-            if (targetSemana === AppState.semanaActiva) {
-                ej.carga_actual = json.data;
+        } catch (err) {
+            actualizarIndicadorGuardado(ejercicioId, 'Error de red', 'text-rose-400');
+        } finally {
+            if (AppState.inFlightSaves[ejercicioId] === savePromise) {
+                delete AppState.inFlightSaves[ejercicioId];
             }
-            const miniBadge = document.getElementById(`hist-badge-${ejercicioId}-${targetSemana}`);
-            if (miniBadge) {
-                const savedPeso = parseFloat(json.data.peso_kg) || 0;
-                miniBadge.textContent = savedPeso > 0 ? `${savedPeso.toFixed(1)}k` : '-';
-            }
-        } else {
-            actualizarIndicadorGuardado(ejercicioId, 'Error', 'text-rose-400');
-            mostrarToast(json.message || 'Error al guardar carga', 'error');
         }
-    } catch (err) {
-        actualizarIndicadorGuardado(ejercicioId, 'Error de red', 'text-rose-400');
-    }
+    })();
+
+    AppState.inFlightSaves[ejercicioId] = savePromise;
+    return savePromise;
 }
 
 function actualizarIndicadorGuardado(ejercicioId, texto, claseColor) {
