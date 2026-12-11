@@ -7,7 +7,14 @@
  */
 
 // Parámetros de conexión a MariaDB / MySQL (predeterminados para entorno XAMPP)
-define('DB_HOST', getenv('DB_HOST') ?: 'localhost');
+$rawDbHost = getenv('DB_HOST');
+$defaultDbHost = (PHP_OS_FAMILY === 'Windows') ? '127.0.0.1' : 'localhost';
+$resolvedDbHost = ($rawDbHost !== false && $rawDbHost !== '') ? $rawDbHost : $defaultDbHost;
+if (PHP_OS_FAMILY === 'Windows' && strtolower($resolvedDbHost) === 'localhost') {
+    // Evita la demora de resolución DNS IPv6 (::1) en Windows XAMPP
+    $resolvedDbHost = '127.0.0.1';
+}
+define('DB_HOST', $resolvedDbHost);
 define('DB_PORT', getenv('DB_PORT') ?: '3306');
 define('DB_NAME', getenv('DB_NAME') ?: 'fit_tracker_db');
 define('DB_USER', getenv('DB_USER') ?: 'root');
@@ -33,6 +40,7 @@ function getDBConnection(): PDO {
         PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
         PDO::ATTR_EMULATE_PREPARES   => false,
+        PDO::ATTR_TIMEOUT            => 5,
         PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES " . DB_CHARSET
     ];
 
@@ -92,6 +100,10 @@ function ensureRegistroCargasSchema(PDO $pdo): void {
     if ($checked) {
         return;
     }
+    if (session_status() === PHP_SESSION_ACTIVE && !empty($_SESSION['_fit_schema_v4_ok'])) {
+        $checked = true;
+        return;
+    }
     $checked = true;
 
     try {
@@ -102,8 +114,10 @@ function ensureRegistroCargasSchema(PDO $pdo): void {
 
         // 1. Verificar existencia de `pesos_series`
         $stmtCol = $pdo->query("SHOW COLUMNS FROM `registro_cargas` LIKE 'pesos_series'");
-        if (!$stmtCol || !$stmtCol->fetch()) {
+        $hasCol = (bool)($stmtCol && $stmtCol->fetch());
+        if (!$hasCol) {
             $pdo->exec("ALTER TABLE `registro_cargas` ADD COLUMN `pesos_series` TEXT NULL DEFAULT NULL COMMENT 'JSON array con pesos por serie ej [30, 35, 35, 45]' AFTER `peso_kg`");
+            $hasCol = true;
         }
 
         // 2. Verificar restricción `chk_semana_valida` (debe permitir 1..6)
@@ -129,6 +143,11 @@ function ensureRegistroCargasSchema(PDO $pdo): void {
                 }
             }
         }
+
+        if (session_status() === PHP_SESSION_ACTIVE && $hasCol) {
+            $_SESSION['_fit_schema_v4_ok'] = true;
+            $_SESSION['_fit_has_pesos_series'] = true;
+        }
     } catch (PDOException $e) {
         // No bloquear la conexión si el usuario DB no tiene permisos de ALTER
     }
@@ -138,9 +157,16 @@ function ensureRegistroCargasSchema(PDO $pdo): void {
  * Indica si la columna `pesos_series` existe actualmente en `registro_cargas`.
  */
 function hasRegistroCargasPesosSeries(PDO $pdo): bool {
+    if (session_status() === PHP_SESSION_ACTIVE && !empty($_SESSION['_fit_has_pesos_series'])) {
+        return true;
+    }
     try {
         $stmt = $pdo->query("SHOW COLUMNS FROM `registro_cargas` LIKE 'pesos_series'");
-        return (bool)($stmt && $stmt->fetch());
+        $exists = (bool)($stmt && $stmt->fetch());
+        if ($exists && session_status() === PHP_SESSION_ACTIVE) {
+            $_SESSION['_fit_has_pesos_series'] = true;
+        }
+        return $exists;
     } catch (PDOException $e) {
         return false;
     }

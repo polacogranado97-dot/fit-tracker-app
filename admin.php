@@ -19,6 +19,11 @@ if (!isLoggedIn() || !isAdmin()) {
 }
 
 $currentUser = getCurrentUser();
+$pdo = getDBConnection();
+$stmtAlumnosInit = $pdo->prepare("SELECT id, nombre, apellido, email, telefono, peso_corporal, rol, admin_id, activo FROM usuarios WHERE rol = 'cliente' AND activo = 1 AND (admin_id = ? OR admin_id IS NULL) ORDER BY nombre ASC, apellido ASC");
+$stmtAlumnosInit->execute([(int)$currentUser['id']]);
+$initialAlumnos = $stmtAlumnosInit->fetchAll();
+releaseAuthSessionLock();
 ?>
 <!DOCTYPE html>
 <html lang="es" class="dark">
@@ -527,16 +532,19 @@ $currentUser = getCurrentUser();
     <!-- SCRIPT DEL PANEL DE ADMINISTRACIÓN -->
     <script>
         const AdminState = {
-            alumnos: [],
+            alumnos: <?= json_encode($initialAlumnos, JSON_UNESCAPED_UNICODE) ?>,
             alumnoActivoId: null,
             alumnoActual: null,
             semanaActiva: 1,
             rutinaActual: null,
             diasRutina: [],
             fotosProgreso: [],
+            fotosCargadasAlumnoId: null,
             pestanaActiva: 'rutina',
             imagenesLocalesCache: null,
+            imagenesLocalesPromise: null,
             listaUsuariosCache: [],
+            usuariosCargados: false,
             currentAdminUserId: <?= (int)$currentUser['id'] ?>
         };
 
@@ -552,9 +560,9 @@ $currentUser = getCurrentUser();
 
         document.addEventListener('DOMContentLoaded', async () => {
             setupAdminListeners();
-            await cargarAlumnosAdmin();
-            await cargarImagenesLocalesAdmin();
-            cargarListaUsuariosAdmin();
+            // Inicializar directamente con los alumnos pre-cargados (evita round-trip inicial action=clientes)
+            // y diferir fotos, imágenes locales y directorio de usuarios hasta que el coach entre a esa vista/modal.
+            await cargarAlumnosAdmin(false);
         });
 
         function setupAdminListeners() {
@@ -619,19 +627,24 @@ $currentUser = getCurrentUser();
             }
         }
 
-        async function cargarAlumnosAdmin() {
+        async function cargarAlumnosAdmin(forceRefresh = true) {
             mostrarSkeletonAlumno(true);
-            mostrarLoader(true);
             try {
-                const res = await fetch('api.php?action=clientes');
-                const json = await res.json();
-                if (json.success && Array.isArray(json.data) && json.data.length > 0) {
-                    AdminState.alumnos = json.data;
-
-                    if (!AdminState.alumnoActivoId || !json.data.some(a => a.id == AdminState.alumnoActivoId)) {
-                        AdminState.alumnoActivoId = json.data[0].id;
+                let lista = Array.isArray(AdminState.alumnos) ? AdminState.alumnos : [];
+                if (forceRefresh || lista.length === 0) {
+                    const res = await fetch('api.php?action=clientes');
+                    const json = await res.json();
+                    if (json.success && Array.isArray(json.data)) {
+                        lista = json.data;
+                        AdminState.alumnos = lista;
                     }
-                    const alumnoSel = json.data.find(a => a.id == AdminState.alumnoActivoId) || json.data[0];
+                }
+
+                if (lista.length > 0) {
+                    if (!AdminState.alumnoActivoId || !lista.some(a => a.id == AdminState.alumnoActivoId)) {
+                        AdminState.alumnoActivoId = lista[0].id;
+                    }
+                    const alumnoSel = lista.find(a => a.id == AdminState.alumnoActivoId) || lista[0];
                     const inputBuscador = document.getElementById('admin-buscar-alumno-top');
                     if (inputBuscador && alumnoSel) {
                         inputBuscador.value = `${alumnoSel.nombre} ${alumnoSel.apellido}`.trim();
@@ -639,14 +652,12 @@ $currentUser = getCurrentUser();
                     await cargarDatosAlumnoSeleccionado(AdminState.alumnoActivoId);
                 } else {
                     document.getElementById('alumno-nombre').textContent = 'No hay alumnos activos';
-                    document.getElementById('alumno-info').textContent = 'Crea uno desde la pestaña "Gestión de Atletas"';
+                    document.getElementById('alumno-info').textContent = 'Los atletas pueden registrarse desde la pantalla de inicio';
                     document.getElementById('alumno-avatar').textContent = '--';
-                    document.getElementById('admin-ejercicios-container').innerHTML = '<p class="text-xs text-slate-400 text-center py-8">Registra un alumno para comenzar su planificación.</p>';
+                    document.getElementById('admin-ejercicios-container').innerHTML = '<p class="text-xs text-slate-400 text-center py-8">No hay atletas activos asignados aún.</p>';
                 }
             } catch (err) {
                 mostrarToastAdmin('Error al conectar con el servidor', 'error');
-            } finally {
-                mostrarLoader(false);
             }
         }
 
@@ -719,6 +730,8 @@ $currentUser = getCurrentUser();
 
             if (id && id != AdminState.alumnoActivoId) {
                 AdminState.alumnoActivoId = parseInt(id);
+                AdminState.fotosProgreso = [];
+                AdminState.fotosCargadasAlumnoId = null;
                 await cargarDatosAlumnoSeleccionado(AdminState.alumnoActivoId);
             }
         }
@@ -771,7 +784,10 @@ $currentUser = getCurrentUser();
                 } else {
                     mostrarToastAdmin(json.message || 'Error al obtener datos', 'error');
                 }
-                await cargarFotosAdminReadOnly(alumnoId);
+                // Cargar fotos solo bajo demanda si el coach está mirando la pestaña "progreso"
+                if (AdminState.pestanaActiva === 'progreso' && AdminState.fotosCargadasAlumnoId !== alumnoId) {
+                    await cargarFotosAdminReadOnly(alumnoId);
+                }
             } catch (err) {
                 mostrarToastAdmin('Error al sincronizar datos del alumno', 'error');
             } finally {
@@ -780,11 +796,17 @@ $currentUser = getCurrentUser();
         }
 
         async function cargarFotosAdminReadOnly(alumnoId) {
+            if (!alumnoId) return;
+            const container = document.getElementById('admin-fotos-container');
+            if (container && AdminState.fotosCargadasAlumnoId !== alumnoId) {
+                container.innerHTML = `<div class="col-span-2 sm:col-span-4 text-center py-10 text-xs text-slate-400">Cargando progreso visual...</div>`;
+            }
             try {
                 const res = await fetch(`api.php?action=get_fotos_progreso_admin&usuario_id=${alumnoId}`);
                 const json = await res.json();
                 if (json.success) {
                     AdminState.fotosProgreso = json.data.fotos || [];
+                    AdminState.fotosCargadasAlumnoId = alumnoId;
                     renderFotosAdminReadOnly();
                 }
             } catch (err) {
@@ -882,7 +904,19 @@ $currentUser = getCurrentUser();
                 btn.type = 'button';
                 btn.className = `flex-1 py-2 rounded-2xl text-xs font-black transition ${act ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20 ring-2 ring-cyan-300' : 'bg-slate-900 text-slate-400 hover:text-white border border-slate-800'}`;
                 btn.textContent = `S${s}`;
-                btn.onclick = () => { AdminState.semanaActiva = s; cargarDatosAlumnoSeleccionado(AdminState.alumnoActivoId); };
+                btn.onclick = () => {
+                    if (AdminState.semanaActiva === s) return;
+                    AdminState.semanaActiva = s;
+                    (AdminState.diasRutina || []).forEach(dia => {
+                        (dia.ejercicios || []).forEach(ej => {
+                            if (ej.historial_cargas && ej.historial_cargas[s]) {
+                                ej.carga_actual = ej.historial_cargas[s];
+                            }
+                        });
+                    });
+                    renderSemanasAdmin();
+                    renderEjerciciosAdmin();
+                };
                 container.appendChild(btn);
             });
         }
@@ -1050,7 +1084,15 @@ $currentUser = getCurrentUser();
                     s.classList.add('hidden');
                 }
             }
-            if (pestana === 'usuarios') { cargarListaUsuariosAdmin(); }
+            if (pestana === 'progreso') {
+                if (AdminState.alumnoActivoId && AdminState.fotosCargadasAlumnoId !== AdminState.alumnoActivoId) {
+                    cargarFotosAdminReadOnly(AdminState.alumnoActivoId);
+                }
+            } else if (pestana === 'usuarios') {
+                if (!AdminState.usuariosCargados) {
+                    cargarListaUsuariosAdmin();
+                }
+            }
         }
 
         function normalizarTexto(txt) {
@@ -1066,6 +1108,7 @@ $currentUser = getCurrentUser();
                 if (json.success && Array.isArray(json.data)) {
                     if (!query) {
                         AdminState.listaUsuariosCache = json.data;
+                        AdminState.usuariosCargados = true;
                     }
                     renderListaUsuariosAdmin(json.data);
                 }
@@ -1096,7 +1139,7 @@ $currentUser = getCurrentUser();
             const qNorm = normalizarTexto(query);
 
             // Si el cache aún no se cargó, cargar desde el backend
-            if (!AdminState.listaUsuariosCache || AdminState.listaUsuariosCache.length === 0) {
+            if (!AdminState.usuariosCargados) {
                 cargarListaUsuariosAdmin(qTrim);
                 return;
             }
@@ -1175,9 +1218,14 @@ $currentUser = getCurrentUser();
                     if (AdminState.alumnoActivoId == id) {
                         AdminState.alumnoActivoId = null;
                         AdminState.alumnoActual = null;
+                        AdminState.fotosProgreso = [];
+                        AdminState.fotosCargadasAlumnoId = null;
                     }
-                    await cargarAlumnosAdmin();
-                    await cargarListaUsuariosAdmin();
+                    AdminState.usuariosCargados = false;
+                    await cargarAlumnosAdmin(true);
+                    if (AdminState.pestanaActiva === 'usuarios') {
+                        await cargarListaUsuariosAdmin();
+                    }
                 } else {
                     mostrarToastAdmin(json.message || 'Error al eliminar usuario', 'error');
                 }
@@ -1189,26 +1237,44 @@ $currentUser = getCurrentUser();
         }
 
         async function cargarImagenesLocalesAdmin() {
-            if (AdminState.imagenesLocalesCache) return;
-            try {
-                const res = await fetch('api.php?action=listar_imagenes_locales');
-                const json = await res.json();
-                if (json.success && Array.isArray(json.data)) {
-                    AdminState.imagenesLocalesCache = json.data;
-                    const select = document.getElementById('admin-ej-select-local');
+            if (AdminState.imagenesLocalesCache) return AdminState.imagenesLocalesCache;
+            if (AdminState.imagenesLocalesPromise) return AdminState.imagenesLocalesPromise;
+
+            const select = document.getElementById('admin-ej-select-local');
+            if (select) {
+                select.innerHTML = '<option value="assets/ejercicios/default.gif">Cargando galería local...</option>';
+            }
+
+            AdminState.imagenesLocalesPromise = (async () => {
+                try {
+                    const res = await fetch('api.php?action=listar_imagenes_locales');
+                    const json = await res.json();
+                    if (json.success && Array.isArray(json.data)) {
+                        AdminState.imagenesLocalesCache = json.data;
+                        if (select) {
+                            const valorActual = document.getElementById('admin-ej-imagen-url')?.value || 'assets/ejercicios/default.gif';
+                            select.innerHTML = '<option value="assets/ejercicios/default.gif">-- Seleccionar de Galería Local --</option>';
+                            json.data.forEach(item => {
+                                const opt = document.createElement('option');
+                                opt.value = item.ruta;
+                                opt.textContent = item.nombre;
+                                if (item.ruta === valorActual) opt.selected = true;
+                                select.appendChild(opt);
+                            });
+                        }
+                        return json.data;
+                    }
+                } catch (e) {
                     if (select) {
                         select.innerHTML = '<option value="assets/ejercicios/default.gif">-- Seleccionar de Galería Local --</option>';
-                        json.data.forEach(item => {
-                            const opt = document.createElement('option');
-                            opt.value = item.ruta;
-                            opt.textContent = item.nombre;
-                            select.appendChild(opt);
-                        });
                     }
+                } finally {
+                    AdminState.imagenesLocalesPromise = null;
                 }
-            } catch (e) {
-                // Silencioso
-            }
+                return null;
+            })();
+
+            return AdminState.imagenesLocalesPromise;
         }
 
         function onImagenLocalAdminChange(url) {
@@ -1287,22 +1353,23 @@ $currentUser = getCurrentUser();
             }
         }
 
-        function abrirModalEjercicioAdmin() {
+        async function abrirModalEjercicioAdmin() {
             const modal = document.getElementById('modal-ejercicio-admin');
             document.getElementById('admin-form-ejercicio').reset();
             document.getElementById('admin-ej-id').value = '';
             document.getElementById('admin-ej-imagen-url').value = 'assets/ejercicios/default.gif';
             document.getElementById('admin-ej-preview-img').src = 'assets/ejercicios/default.gif';
             document.getElementById('admin-modal-ejercicio-titulo').textContent = 'Nuevo Ejercicio de Rutina';
-            limpiarBuscadorEjerciciosAdmin();
             modal.classList.remove('hidden');
+            await cargarImagenesLocalesAdmin();
+            limpiarBuscadorEjerciciosAdmin();
         }
 
         function cerrarModalEjercicioAdmin() {
             document.getElementById('modal-ejercicio-admin').classList.add('hidden');
         }
 
-        function editarEjercicioAdmin(id) {
+        async function editarEjercicioAdmin(id) {
             let ej = null;
             for (const d of AdminState.diasRutina) {
                 const found = d.ejercicios.find(e => e.id == id);
@@ -1320,13 +1387,14 @@ $currentUser = getCurrentUser();
             document.getElementById('admin-ej-imagen-url').value = ej.imagen_url || 'assets/ejercicios/default.gif';
             document.getElementById('admin-ej-obs').value = ej.observaciones || '';
 
+            actualizarPrevisualizacionSf(ej.imagen_url);
+            document.getElementById('modal-ejercicio-admin').classList.remove('hidden');
+
+            await cargarImagenesLocalesAdmin();
             const selectLocal = document.getElementById('admin-ej-select-local');
             if (selectLocal && ej.imagen_url) {
                 selectLocal.value = ej.imagen_url;
             }
-
-            actualizarPrevisualizacionSf(ej.imagen_url);
-            document.getElementById('modal-ejercicio-admin').classList.remove('hidden');
         }
 
         async function guardarEjercicioAdmin(e) {
@@ -1524,8 +1592,11 @@ $currentUser = getCurrentUser();
                 if (json.success) {
                     cerrarModalUsuarioAdmin();
                     mostrarToastAdmin(json.message || 'Usuario guardado', 'success');
-                    await cargarListaUsuariosAdmin();
-                    await cargarAlumnosAdmin();
+                    AdminState.usuariosCargados = false;
+                    await cargarAlumnosAdmin(true);
+                    if (AdminState.pestanaActiva === 'usuarios') {
+                        await cargarListaUsuariosAdmin();
+                    }
                 } else {
                     mostrarToastAdmin(json.message || 'Error al guardar usuario', 'error');
                 }

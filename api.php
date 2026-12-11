@@ -26,8 +26,20 @@ if ($requestMethod === 'OPTIONS') {
 }
 
 startAuthSession();
-$pdo = getDBConnection();
 $action = $_GET['action'] ?? $_POST['action'] ?? '';
+$accionesSinBD = ['listar_imagenes_locales'];
+$pdo = in_array($action, $accionesSinBD, true) ? null : getDBConnection();
+
+// Liberar bloqueo de sesión inmediatamente para acciones que no modifican $_SESSION,
+// evitando que múltiples peticiones fetch() del navegador se bloqueen entre sí.
+$accionesModificanSesion = ['login', 'registro', 'register', 'logout'];
+if (!in_array($action, $accionesModificanSesion, true)) {
+    // Asegurar que la caché de usuario autenticado quede resuelta antes de cerrar sesión si aplica
+    if (!in_array($action, $accionesSinBD, true) && isLoggedIn()) {
+        getCurrentUser();
+    }
+    releaseAuthSessionLock();
+}
 
 try {
     switch ($action) {
@@ -413,17 +425,17 @@ try {
                 $clienteId = (int)$currentUser['id'];
             }
 
-            // Control de aislamiento Multi-Tenant:
-            if (!canAccessUserData($clienteId)) {
-                sendJsonResponse(false, null, 'No tienes permisos para consultar la rutina de este cliente.', 403);
-            }
-
-            // Datos del cliente
-            $stmtC = $pdo->prepare("SELECT id, nombre, apellido, email, telefono, peso_corporal, observaciones, foto_perfil, rol FROM usuarios WHERE id = ?");
+            // Datos del cliente (incluye admin_id para validar permisos en una sola consulta)
+            $stmtC = $pdo->prepare("SELECT id, nombre, apellido, email, telefono, peso_corporal, observaciones, foto_perfil, rol, admin_id FROM usuarios WHERE id = ?");
             $stmtC->execute([$clienteId]);
             $cliente = $stmtC->fetch();
             if (!$cliente) {
                 sendJsonResponse(false, null, 'Cliente no encontrado.', 404);
+            }
+
+            // Control de aislamiento Multi-Tenant sin consulta SQL duplicada:
+            if (!canAccessUserData($clienteId, $cliente)) {
+                sendJsonResponse(false, null, 'No tienes permisos para consultar la rutina de este cliente.', 403);
             }
 
             // Rutina activa
@@ -460,7 +472,11 @@ try {
             if (!empty($ejercicios)) {
                 $ejercicioIds = array_column($ejercicios, 'id');
                 $placeholders = implode(',', array_fill(0, count($ejercicioIds), '?'));
-                $stmtCargas = $pdo->prepare("SELECT * FROM registro_cargas WHERE ejercicio_id IN ($placeholders)");
+                $hasPesosSeriesCol = hasRegistroCargasPesosSeries($pdo);
+                $camposCargas = $hasPesosSeriesCol
+                    ? 'id, ejercicio_id, semana, peso_kg, pesos_series, porcentaje_carga, completado, notas'
+                    : 'id, ejercicio_id, semana, peso_kg, porcentaje_carga, completado, notas';
+                $stmtCargas = $pdo->prepare("SELECT $camposCargas FROM registro_cargas WHERE ejercicio_id IN ($placeholders)");
                 $stmtCargas->execute($ejercicioIds);
                 $todasCargas = $stmtCargas->fetchAll();
 
@@ -785,6 +801,7 @@ try {
             $pesosSeriesOrigen = $origen['pesos_series'] ?? null;
             $hasPesosSeriesCol = hasRegistroCargasPesosSeries($pdo);
 
+            $notaCopiada = $origen['notas'] ?: ('Copiado desde S' . $semanaOrigen);
             if ($hasPesosSeriesCol) {
                 $stmtUpsert = $pdo->prepare("INSERT INTO registro_cargas (ejercicio_id, semana, peso_kg, pesos_series, porcentaje_carga, completado, notas)
                                              VALUES (?, ?, ?, ?, ?, 0, ?)
@@ -795,7 +812,7 @@ try {
                                                 completado = 0,
                                                 notas = VALUES(notas),
                                                 updated_at = NOW()");
-                $stmtUpsert->execute([$ejercicioId, $semanaDestino, $nuevoPeso, $pesosSeriesOrigen, $nuevoPorcentaje, $origen['notas'] ?: ('Copiado desde S' . $semanaOrigen)]);
+                $stmtUpsert->execute([$ejercicioId, $semanaDestino, $nuevoPeso, $pesosSeriesOrigen, $nuevoPorcentaje, $notaCopiada]);
             } else {
                 $stmtUpsert = $pdo->prepare("INSERT INTO registro_cargas (ejercicio_id, semana, peso_kg, porcentaje_carga, completado, notas)
                                              VALUES (?, ?, ?, ?, 0, ?)
@@ -805,7 +822,7 @@ try {
                                                 completado = 0,
                                                 notas = VALUES(notas),
                                                 updated_at = NOW()");
-                $stmtUpsert->execute([$ejercicioId, $semanaDestino, $nuevoPeso, $nuevoPorcentaje, $origen['notas'] ?: ('Copiado desde S' . $semanaOrigen)]);
+                $stmtUpsert->execute([$ejercicioId, $semanaDestino, $nuevoPeso, $nuevoPorcentaje, $notaCopiada]);
             }
 
             sendJsonResponse(true, [
@@ -813,7 +830,9 @@ try {
                 'semana'           => $semanaDestino,
                 'peso_kg'          => $nuevoPeso,
                 'pesos_series'     => !empty($pesosSeriesOrigen) ? (is_array($pesosSeriesOrigen) ? $pesosSeriesOrigen : json_decode($pesosSeriesOrigen, true)) : null,
-                'porcentaje_carga' => $nuevoPorcentaje
+                'porcentaje_carga' => $nuevoPorcentaje,
+                'completado'       => 0,
+                'notas'            => $notaCopiada
             ], "Carga copiada a Semana $semanaDestino con los mismos valores de S$semanaOrigen.");
             break;
 
@@ -944,18 +963,18 @@ try {
                 sendJsonResponse(false, null, 'Debe especificar el ID del alumno para consultar su progreso visual.', 400);
             }
 
-            // Aislamiento Multi-Tenant: verificar que el alumno pertenezca al admin actual
-            if (!canAccessUserData($usuarioId)) {
-                sendJsonResponse(false, null, 'No tienes permisos para consultar las fotos de este alumno.', 403);
-            }
-
-            // Verificar existencia del alumno
-            $stmtAlumno = $pdo->prepare("SELECT id, nombre, apellido, peso_corporal FROM usuarios WHERE id = ?");
+            // Verificar existencia del alumno e incluir admin_id para validar aislamiento sin doble consulta
+            $stmtAlumno = $pdo->prepare("SELECT id, nombre, apellido, peso_corporal, admin_id FROM usuarios WHERE id = ?");
             $stmtAlumno->execute([$usuarioId]);
             $alumno = $stmtAlumno->fetch();
 
             if (!$alumno) {
                 sendJsonResponse(false, null, 'Alumno no encontrado.', 404);
+            }
+
+            // Aislamiento Multi-Tenant: verificar que el alumno pertenezca al admin actual
+            if (!canAccessUserData($usuarioId, $alumno)) {
+                sendJsonResponse(false, null, 'No tienes permisos para consultar las fotos de este alumno.', 403);
             }
 
             $sql = "SELECT * FROM fotos_progreso WHERE usuario_id = ?";
@@ -1028,19 +1047,21 @@ try {
         case 'listar_imagenes_locales':
             $dir = __DIR__ . '/assets/ejercicios/exercise_images';
             $archivosValidos = [];
-            $formatosPermitidos = ['gif', 'png', 'jpg', 'jpeg', 'svg', 'webp'];
+            $formatosPermitidos = ['gif' => true, 'png' => true, 'jpg' => true, 'jpeg' => true, 'svg' => true, 'webp' => true];
 
             if (is_dir($dir)) {
-                $items = scandir($dir);
-                foreach ($items as $item) {
-                    if ($item === '.' || $item === '..') {
-                        continue;
-                    }
-                    $rutaCompleta = $dir . DIRECTORY_SEPARATOR . $item;
-                    if (is_file($rutaCompleta)) {
+                $items = scandir($dir, SCANDIR_SORT_NONE);
+                if (is_array($items)) {
+                    foreach ($items as $item) {
+                        if ($item === '.' || $item === '..') {
+                            continue;
+                        }
                         $ext = strtolower(pathinfo($item, PATHINFO_EXTENSION));
-                        if (in_array($ext, $formatosPermitidos)) {
-                            // Limpiar nombre para visualización amigable
+                        if (!isset($formatosPermitidos[$ext])) {
+                            continue;
+                        }
+                        $rutaCompleta = $dir . DIRECTORY_SEPARATOR . $item;
+                        if (is_file($rutaCompleta)) {
                             $nombreBase = pathinfo($item, PATHINFO_FILENAME);
                             $nombreLimpio = preg_replace('/^\d+[-_]?/', '', $nombreBase);
                             $nombreLimpio = str_replace('_', ' ', $nombreLimpio);

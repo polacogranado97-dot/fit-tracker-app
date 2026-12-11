@@ -113,24 +113,48 @@ function isAdmin(): bool {
 }
 
 /**
- * Retorna la información completa del usuario actualmente autenticado
+ * Libera el bloqueo de archivo de sesión PHP cuando ya no se escribirá en $_SESSION,
+ * permitiendo que peticiones concurrentes (fetch en paralelo) se ejecuten sin esperar.
  */
-function getCurrentUser(): ?array {
+function releaseAuthSessionLock(): void {
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        session_write_close();
+    }
+}
+
+/**
+ * Retorna la información completa del usuario actualmente autenticado (cacheado por request)
+ */
+function getCurrentUser(bool $forceRefresh = false): ?array {
+    static $cachedUser = null;
+    static $cachedUserId = null;
+
     startAuthSession();
     if (!isLoggedIn()) {
+        $cachedUser = null;
+        $cachedUserId = null;
         return null;
+    }
+
+    $sessionUserId = (int)$_SESSION['user_id'];
+    if (!$forceRefresh && $cachedUser !== null && $cachedUserId === $sessionUserId) {
+        return $cachedUser;
     }
 
     $pdo = getDBConnection();
     $stmt = $pdo->prepare("SELECT id, nombre, apellido, email, rol, admin_id, peso_corporal, telefono, observaciones, foto_perfil, activo, created_at FROM usuarios WHERE id = ?");
-    $stmt->execute([(int)$_SESSION['user_id']]);
+    $stmt->execute([$sessionUserId]);
     $user = $stmt->fetch();
 
     if (!$user || (int)$user['activo'] !== 1) {
+        $cachedUser = null;
+        $cachedUserId = null;
         logoutUser();
         return null;
     }
 
+    $cachedUser = $user;
+    $cachedUserId = $sessionUserId;
     return $user;
 }
 
@@ -169,9 +193,9 @@ function requireAdmin(bool $isApi = true): array {
 
 /**
  * Verifica si el usuario actual tiene permiso para leer o modificar datos del usuario objetivo.
- * El Admin puede acceder a cualquiera; el Cliente solo puede acceder a sí mismo.
+ * El Admin puede acceder a cualquiera de sus atletas; el Cliente solo puede acceder a sí mismo.
  */
-function canAccessUserData(int $targetUserId): bool {
+function canAccessUserData(int $targetUserId, ?array $targetUser = null): bool {
     $currentUser = getCurrentUser();
     if (!$currentUser) {
         return false;
@@ -182,6 +206,10 @@ function canAccessUserData(int $targetUserId): bool {
     }
     // Aislamiento Multi-Administrador: Un Admin solo puede acceder a atletas vinculados a su propia cuenta
     if ($currentUser['rol'] === 'admin') {
+        if ($targetUser !== null && array_key_exists('admin_id', $targetUser)) {
+            $ownerAdminId = $targetUser['admin_id'];
+            return $ownerAdminId === null || (int)$ownerAdminId === (int)$currentUser['id'];
+        }
         $pdo = getDBConnection();
         $stmt = $pdo->prepare("SELECT id FROM usuarios WHERE id = ? AND (admin_id = ? OR id = ? OR admin_id IS NULL)");
         $stmt->execute([$targetUserId, (int)$currentUser['id'], (int)$currentUser['id']]);

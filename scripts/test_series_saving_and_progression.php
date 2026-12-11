@@ -110,6 +110,6 @@ $appJs = file_get_contents(__DIR__ . '/../js/app.js');
 assertTest(strpos($appJs, 'flushPendingSaves') !== false, "flushPendingSaves implementado para evitar condiciones de carrera");
 assertTest(strpos($appJs, 'guardarCargaInmediata(ejercicioId, semanaTarget') !== false, "guardarCargaInmediata acepta semanaTarget explícita");
 assertTest(strpos($appJs, 'await flushPendingSaves()') !== false, "Navegador de semanas vacía saves pendientes antes de cambiar de semana");
-assertTest(strpos($appJs, 'AppState.semanaActiva = semanaDestino') !== false, "copiarASiguienteSemana avanza automáticamente a la semana destino");
+assertTest(strpos($appJs, 'AppState.semanaActiva = semanaDestino') !== false || strpos($appJs, 'cambiarSemanaLocalApp(semanaDestino)') !== false, "copiarASiguienteSemana avanza automáticamente a la semana destino");
 
 echo "\nTODAS LAS PRUEBAS COMPLETADAS CON ÉXITO (100% OK).\n";

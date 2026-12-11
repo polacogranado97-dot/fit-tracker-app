@@ -592,13 +592,35 @@ function renderNavegadorSemanas() {
         btn.addEventListener('click', async () => {
             if (AppState.semanaActiva !== s) {
                 await flushPendingSaves();
-                AppState.semanaActiva = s;
-                cargarRutinaCliente(AppState.clienteActivoId, s);
+                cambiarSemanaLocalApp(s);
             }
         });
 
         container.appendChild(btn);
     });
+}
+
+function cambiarSemanaLocalApp(s) {
+    AppState.semanaActiva = s;
+    (AppState.diasRutina || []).forEach(dia => {
+        (dia.ejercicios || []).forEach(ej => {
+            if (ej.historial_cargas && ej.historial_cargas[s]) {
+                ej.carga_actual = ej.historial_cargas[s];
+            } else {
+                ej.carga_actual = {
+                    ejercicio_id: ej.id,
+                    semana: s,
+                    peso_kg: 0,
+                    pesos_series: null,
+                    porcentaje_carga: 0,
+                    completado: 0,
+                    notas: ''
+                };
+            }
+        });
+    });
+    renderNavegadorSemanas();
+    renderRutinaEjercicios();
 }
 
 function renderFiltroDias() {
@@ -757,8 +779,10 @@ function crearTarjetaEjercicio(ej) {
     }
 
     let seriesInputsHtml = '';
+    const initialSeriesVals = [];
     for (let i = 0; i < numSeries; i++) {
         const sVal = (seriesPesos[i] !== undefined && seriesPesos[i] !== null && seriesPesos[i] !== 0 && seriesPesos[i] !== '0') ? seriesPesos[i] : '';
+        initialSeriesVals.push(sVal !== '' ? (parseFloat(sVal) || 0) : 0);
         seriesInputsHtml += `
             <div class="flex-1 min-w-[70px] bg-slate-900 border border-slate-700/80 hover:border-slate-600 focus-within:border-emerald-500 focus-within:ring-1 focus-within:ring-emerald-500/20 rounded-xl p-2 text-center transition">
                 <span class="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">Serie ${i + 1}</span>
@@ -778,6 +802,19 @@ function crearTarjetaEjercicio(ej) {
             </div>
         `;
     }
+
+    const initialPos = initialSeriesVals.filter(p => p > 0);
+    const initialMax = initialPos.length > 0 ? Math.max(...initialPos) : 0;
+    if (!ej._lastSavedKeys) ej._lastSavedKeys = {};
+    ej._lastSavedKeys[AppState.semanaActiva] = JSON.stringify({
+        ejercicio_id: ej.id,
+        semana: AppState.semanaActiva,
+        peso_kg: initialMax > 0 ? initialMax : (pesoKg > 0 ? pesoKg : 0),
+        pesos_series: initialSeriesVals,
+        porcentaje_carga: porcentaje > 0 ? porcentaje : 0,
+        completado: completado ? 1 : 0,
+        notas: carga.notas ? String(carga.notas).trim() : ''
+    });
 
     card.innerHTML = `
         <!-- Encabezado de Ejercicio con Miniatura de Técnica -->
@@ -1079,28 +1116,37 @@ async function guardarCargaInmediata(ejercicioId, semanaTarget = null) {
     const notas = inputNotas ? inputNotas.value.trim() : '';
     const completado = parseInt(ej.carga_actual?.completado) === 1 ? 1 : 0;
 
+    const payload = {
+        ejercicio_id: ejercicioId,
+        semana: targetSemana,
+        peso_kg: pesoKg,
+        pesos_series: pesosSeries,
+        porcentaje_carga: porcentaje,
+        completado: completado,
+        notas: notas
+    };
+    const payloadKey = JSON.stringify(payload);
+    if (!ej._lastSavedKeys) ej._lastSavedKeys = {};
+
+    // Si hay un guardado en curso con exactamente los mismos datos o ya se guardó idéntico, evitar POST duplicado
+    if (ej._lastSavedKeys[targetSemana] === payloadKey) {
+        actualizarIndicadorGuardado(ejercicioId, 'Guardado ✓', 'text-emerald-400');
+        return AppState.inFlightSaves[ejercicioId] || Promise.resolve();
+    }
+
     actualizarIndicadorGuardado(ejercicioId, 'Sincronizando...', 'text-cyan-400');
 
     const savePromise = (async () => {
         try {
-            const payload = {
-                ejercicio_id: ejercicioId,
-                semana: targetSemana,
-                peso_kg: pesoKg,
-                pesos_series: pesosSeries,
-                porcentaje_carga: porcentaje,
-                completado: completado,
-                notas: notas
-            };
-
             const res = await fetch(`${API_URL}?action=carga_guardar`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
+                body: payloadKey
             });
 
             const json = await res.json();
             if (json.success) {
+                ej._lastSavedKeys[targetSemana] = payloadKey;
                 actualizarIndicadorGuardado(ejercicioId, 'Guardado ✓', 'text-emerald-400');
                 if (ej.historial_cargas) {
                     ej.historial_cargas[targetSemana] = json.data;
@@ -1163,9 +1209,12 @@ async function copiarASiguienteSemana(ejercicioId) {
         const json = await res.json();
         if (json.success) {
             mostrarToast(`Carga copiada fielmente a S${semanaDestino}`, 'success');
-            // Avanzar automáticamente a la semana destino para que el usuario vea los datos clonados
-            AppState.semanaActiva = semanaDestino;
-            await cargarRutinaCliente(AppState.clienteActivoId, semanaDestino);
+            const ej = buscarEjercicioPorId(ejercicioId);
+            if (ej && json.data) {
+                if (!ej.historial_cargas) ej.historial_cargas = {};
+                ej.historial_cargas[semanaDestino] = json.data;
+            }
+            cambiarSemanaLocalApp(semanaDestino);
         } else {
             mostrarToast(json.message || 'Error al clonar', 'error');
         }
